@@ -4,12 +4,20 @@ import json
 import logging
 import os
 import re
+import time
+import warnings
+import xml.etree.ElementTree as ET
 from threading import Lock
 from urllib.parse import urljoin, urlsplit
 
 import feedparser
 import requests
 from bs4 import BeautifulSoup
+
+try:
+    from bs4 import XMLParsedAsHTMLWarning
+except ImportError:
+    XMLParsedAsHTMLWarning = None
 
 try:
     from curl_cffi import requests as curl_requests
@@ -19,8 +27,6 @@ except ImportError:
 log = logging.getLogger("ai_stack_bot")
 
 # Fallback headers used ONLY when curl_cffi is unavailable (plain requests).
-# When curl_cffi is active, never override User-Agent or Sec-Ch-Ua* headers:
-# curl_cffi sends the exact header set matching its TLS/HTTP2 fingerprint.
 HTML_BROWSER_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
@@ -29,9 +35,8 @@ HTML_BROWSER_HEADERS = {
 
 SCRAPER_PROXY_URL = os.getenv("SCRAPER_PROXY_URL", "").strip()
 JINA_API_KEY = os.getenv("JINA_API_KEY", "").strip()
+MAX_HTTP_RESPONSE_BYTES = 5 * 1024 * 1024
 
-# Domains known to return HTTP 403 to plain Python requests TLS fingerprints;
-# skip straight to browser TLS impersonation (curl_cffi) on these domains.
 _TLS_IMPERSONATE_DOMAINS = {
     "openai.com",
     "anthropic.com",
@@ -43,6 +48,82 @@ _TLS_IMPERSONATE_LOCK = Lock()
 
 _IMPERSONATE_PROFILES = ("chrome", "safari", "firefox")
 
+_BLOCK_PAGE_PATTERNS = (
+    "just a moment...",
+    "attention required! | cloudflare",
+    "cf-browser-verification",
+    "enable javascript and cookies to continue",
+    "checking your browser before accessing",
+    "access denied |",
+)
+
+
+class _BoundedResponse:
+    """Lightweight response wrapper carrying strictly size-capped bytes."""
+
+    def __init__(self, status_code, headers, content, encoding=None, apparent_encoding=None):
+        self.status_code = status_code
+        self.headers = headers or {}
+        self.content = content
+        self.encoding = encoding
+        self.apparent_encoding = apparent_encoding
+
+    @property
+    def text(self):
+        return decode_response_text(self)
+
+    def json(self):
+        return json.loads(self.text)
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise requests.HTTPError(f"HTTP {self.status_code}")
+
+
+def safe_http_get(url, headers=None, timeout=(10, 20), proxies=None, max_bytes=MAX_HTTP_RESPONSE_BYTES, allow_redirects=True):
+    """Stream an HTTP GET response and cap bytes read to prevent OOM on oversized files."""
+    with requests.get(
+        url,
+        headers=headers,
+        timeout=timeout,
+        proxies=proxies,
+        allow_redirects=allow_redirects,
+        stream=True,
+    ) as resp:
+        content_len = resp.headers.get("Content-Length")
+        if content_len:
+            try:
+                if int(content_len) > max_bytes:
+                    raise ValueError(f"Response Content-Length {content_len} exceeds limit {max_bytes}")
+            except ValueError as exc:
+                if "exceeds limit" in str(exc):
+                    raise
+        chunks = []
+        total = 0
+        for chunk in resp.iter_content(chunk_size=32768):
+            if not chunk:
+                continue
+            if total + len(chunk) > max_bytes:
+                chunks.append(chunk[: max(0, max_bytes - total)])
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        return _BoundedResponse(
+            status_code=resp.status_code,
+            headers=dict(resp.headers),
+            content=b"".join(chunks),
+            encoding=resp.encoding,
+            apparent_encoding=getattr(resp, "apparent_encoding", None),
+        )
+
+
+def is_block_page(text):
+    """Detect Cloudflare/WAF challenge pages so they are logged instead of looking like empty feeds."""
+    if not text:
+        return False
+    head = str(text)[:3000].lower()
+    return any(pat in head for pat in _BLOCK_PAGE_PATTERNS)
+
 
 def _utc_now():
     return dt.datetime.now(dt.timezone.utc)
@@ -52,7 +133,7 @@ def _clean_text(text):
     if not text:
         return ""
     text = html.unescape(str(text))
-    text = re.sub(r"<[^>]+>", " ", text)
+    text = re.sub(r"</?[a-zA-Z][^>]*>", " ", text)
     text = re.sub(r"\s+", " ", text).strip()
     return text
 
@@ -74,11 +155,7 @@ def _get_proxies():
 
 
 def split_pipe_specs(raw):
-    """Split 'Label=URL|Label2=URL2' on '|' ONLY outside regex parentheses/brackets.
-
-    Prevents regex alternations such as '(?:blog|posts|articles)' inside
-    HTML_SCRAPER_TARGETS from being shattered into bogus target entries.
-    """
+    """Split 'Label=URL|Label2=URL2' on '|' ONLY outside regex parentheses/brackets."""
     parts = []
     buf = []
     paren_depth = 0
@@ -136,8 +213,6 @@ def decode_response_text(resp):
 
 
 def _filter_safe_override_headers(headers):
-    """Strip fingerprint-sensitive headers (User-Agent, Sec-Ch-Ua*, Sec-Fetch-*)
-    so curl_cffi's native TLS/HTTP2/header profile stays 100% consistent."""
     if not headers:
         return {}
     blocked_prefixes = ("user-agent", "sec-ch-ua", "sec-fetch-")
@@ -148,11 +223,9 @@ def _filter_safe_override_headers(headers):
     }
 
 
-def browser_get(url, headers=None, timeout=25, accept_json=False):
-    """Fetch a URL with curl_cffi browser impersonation (preserving its native
-    TLS + HTTP/2 + header fingerprint without conflicting User-Agent overrides),
-    rotating browser profiles if the first profile receives HTTP 403/429."""
+def browser_get(url, headers=None, timeout=20, accept_json=False, max_bytes=MAX_HTTP_RESPONSE_BYTES):
     proxies = _get_proxies()
+    deadline = time.monotonic() + max(timeout * 1.5, 25)
 
     if curl_requests is not None:
         safe_headers = _filter_safe_override_headers(headers)
@@ -162,10 +235,13 @@ def browser_get(url, headers=None, timeout=25, accept_json=False):
 
         last_resp = None
         for profile in _IMPERSONATE_PROFILES:
+            remaining = deadline - time.monotonic()
+            if remaining <= 2:
+                break
             try:
                 kwargs = {
                     "impersonate": profile,
-                    "timeout": timeout,
+                    "timeout": min(timeout, remaining),
                     "allow_redirects": True,
                 }
                 if safe_headers:
@@ -183,28 +259,30 @@ def browser_get(url, headers=None, timeout=25, accept_json=False):
         if last_resp is not None:
             return last_resp
 
-    # Plain requests fallback only when curl_cffi is not installed
     req_headers = dict(HTML_BROWSER_HEADERS)
     if accept_json:
         req_headers["Accept"] = "application/json,text/plain,*/*"
     if headers:
         req_headers.update(headers)
-    return requests.get(
+    return safe_http_get(
         url,
         headers=req_headers,
-        timeout=timeout,
-        allow_redirects=True,
+        timeout=(min(10, timeout), timeout),
         proxies=proxies,
+        max_bytes=max_bytes,
     )
 
 
-def fetch_rss_with_tls_fallback(feed_url, request_headers, timeout=35):
-    """Fetch an RSS/Atom URL, skipping plain requests on known-403 domains and
-    auto-escalating HTTP 403 responses to browser TLS impersonation."""
+def fetch_rss_with_tls_fallback(feed_url, request_headers, timeout=25):
     feed_domain = _normalize_domain(feed_url)
     if feed_domain in _TLS_IMPERSONATE_DOMAINS and curl_requests is not None:
         return browser_get(feed_url, headers=request_headers, timeout=timeout)
-    response = requests.get(feed_url, headers=request_headers, timeout=timeout)
+    response = safe_http_get(
+        feed_url,
+        headers=request_headers,
+        timeout=(10, timeout),
+        max_bytes=MAX_HTTP_RESPONSE_BYTES,
+    )
     if response.status_code == 403 and curl_requests is not None:
         with _TLS_IMPERSONATE_LOCK:
             _TLS_IMPERSONATE_DOMAINS.add(feed_domain)
@@ -223,12 +301,10 @@ def _unwrap_wayback_url(url_str):
 
 
 def clean_scraped_title(raw_title):
-    """Unescape HTML entities, strip tags, and collapse whitespace for clean readable titles."""
     return _clean_text(raw_title)
 
 
 def is_garbage_title(title):
-    """Reject navigation labels, boilerplate, Cloudflare challenges, or unreadable garbled strings."""
     if not title or len(title) < 15:
         return True
     low = title.lower().strip()
@@ -272,6 +348,10 @@ def _parse_rss_bytes_to_scraped_items(raw_bytes, label, max_items, normalize_url
 
 
 def _parse_html_articles(html_text, base_url, label, url_pattern, ignore_patterns, max_items, normalize_url_fn=_normalize_url):
+    if is_block_page(html_text):
+        log.warning(f"html_scraper: block/challenge page detected for '{label}' ({base_url}).")
+        return []
+
     site_items = []
     seen_urls = set()
     base_netloc = urlsplit(base_url).netloc.lower().lstrip("www.")
@@ -308,7 +388,7 @@ def _parse_html_articles(html_text, base_url, label, url_pattern, ignore_pattern
             parsed_url = urlsplit(full_url)
             if parsed_url.netloc.lower().lstrip("www.") != base_netloc:
                 continue
-            if url_pattern and not re.search(url_pattern, full_url):
+            if url_pattern and not re.search(url_pattern, full_url, re.IGNORECASE):
                 continue
             if not url_pattern and (ignore_patterns.search(parsed_url.path) or len(parsed_url.path.strip("/")) < 4):
                 continue
@@ -342,7 +422,7 @@ def _parse_html_articles(html_text, base_url, label, url_pattern, ignore_pattern
             continue
 
         if url_pattern:
-            if not re.search(url_pattern, full_url):
+            if not re.search(url_pattern, full_url, re.IGNORECASE):
                 continue
         else:
             if ignore_patterns.search(parsed_url.path) or len(parsed_url.path.strip("/")) < 4:
@@ -406,13 +486,42 @@ def _parse_html_articles(html_text, base_url, label, url_pattern, ignore_pattern
     return site_items
 
 
+def _extract_markdown_excerpt(md_text, match_end, title, window=900):
+    trailing = md_text[match_end:match_end + window]
+    if not trailing:
+        return ""
+    excerpt_lines = []
+    for raw_line in trailing.splitlines():
+        line = raw_line.strip()
+        if not line:
+            if excerpt_lines:
+                break
+            continue
+        if line.startswith(("#", "---", "===", "* ", "- ")):
+            if excerpt_lines:
+                break
+            continue
+        if re.search(r"!?\[[^\]]{15,}\]\(https?://", line):
+            break
+        cleaned = re.sub(r"!\[[^\]]*\]\([^\)]*\)", "", line)
+        cleaned = re.sub(r'\[([^\]]+)\]\(https?://[^\s\)]+(?:\s+"[^"]*")?\)', r"\1", cleaned)
+        cleaned = re.sub(r"[#*_`>]+", "", cleaned)
+        cleaned = _clean_text(cleaned)
+        if not cleaned or len(cleaned) < 25 or cleaned.lower() == title.lower():
+            continue
+        excerpt_lines.append(cleaned)
+        if sum(len(x) for x in excerpt_lines) >= 450:
+            break
+    return " ".join(excerpt_lines)[:1200]
+
+
 def _parse_markdown_links(md_text, base_url, label, url_pattern, ignore_patterns, max_items, normalize_url_fn=_normalize_url):
-    """Extract article items from rendered Markdown (e.g., Jina Reader output)."""
+    """Extract article items and surrounding excerpts from rendered Markdown."""
     items = []
     seen = set()
     base_netloc = urlsplit(base_url).netloc.lower().lstrip("www.")
 
-    for match in re.finditer(r"(?<!!)\[([^\]]{15,240})\]\((https?://[^\s\)]+)\)", md_text):
+    for match in re.finditer(r'(?<!!)\[([^\]]{15,300})\]\((https?://[^\s\)]+)(?:\s+"[^"]*")?\)', md_text):
         raw_title, raw_url = match.group(1), match.group(2)
         cleaned_title = re.sub(r"!\[[^\]]*\]\([^\)]*\)", "", raw_title)
         cleaned_title = re.sub(r"[#*_`]+", "", cleaned_title)
@@ -423,7 +532,7 @@ def _parse_markdown_links(md_text, base_url, label, url_pattern, ignore_patterns
         parsed = urlsplit(raw_url)
         if parsed.netloc.lower().lstrip("www.") != base_netloc:
             continue
-        if url_pattern and not re.search(url_pattern, raw_url):
+        if url_pattern and not re.search(url_pattern, raw_url, re.IGNORECASE):
             continue
         if not url_pattern and (ignore_patterns.search(parsed.path) or len(parsed.path.strip("/")) < 4):
             continue
@@ -439,6 +548,9 @@ def _parse_markdown_links(md_text, base_url, label, url_pattern, ignore_patterns
             y, m, d = date_match.groups()
             pub_date = f"{y}-{int(m):02d}-{int(d):02d}T00:00:00+00:00"
 
+        excerpt = _extract_markdown_excerpt(md_text, match.end(), title)
+        raw_summary = f"{title} — {excerpt}"[:2200] if excerpt else title
+
         items.append({
             "title": title,
             "url": norm_url,
@@ -446,7 +558,7 @@ def _parse_markdown_links(md_text, base_url, label, url_pattern, ignore_patterns
             "source_type": "scraped_web",
             "published_at": pub_date,
             "category": "AI Stack",
-            "raw_summary": title,
+            "raw_summary": raw_summary,
         })
         if len(items) >= max_items:
             break
@@ -454,8 +566,6 @@ def _parse_markdown_links(md_text, base_url, label, url_pattern, ignore_patterns
 
 
 def _scrape_via_jina_reader(base_url, label, url_pattern, ignore_patterns, max_items, normalize_url_fn=_normalize_url):
-    """Fetch a rendered page via Jina Reader (r.jina.ai) when direct datacenter IP
-    requests hit a Cloudflare JS/WAF challenge."""
     reader_url = f"https://r.jina.ai/{base_url}"
     headers = {
         "Accept": "text/plain,text/markdown,*/*",
@@ -464,11 +574,13 @@ def _scrape_via_jina_reader(base_url, label, url_pattern, ignore_patterns, max_i
     if JINA_API_KEY:
         headers["Authorization"] = f"Bearer {JINA_API_KEY}"
     try:
-        resp = requests.get(reader_url, headers=headers, timeout=30)
+        resp = safe_http_get(reader_url, headers=headers, timeout=(10, 25), max_bytes=MAX_HTTP_RESPONSE_BYTES)
         if resp.status_code != 200:
+            log.warning(f"scraper[{label}]: Jina Reader returned HTTP {resp.status_code}")
             return []
         md_text = decode_response_text(resp)
-        if not md_text or "Just a moment..." in md_text[:500]:
+        if not md_text or is_block_page(md_text):
+            log.warning(f"scraper[{label}]: Jina Reader returned empty or challenge content")
             return []
         return _parse_markdown_links(
             md_text, base_url, label, url_pattern, ignore_patterns, max_items, normalize_url_fn
@@ -520,63 +632,182 @@ def _scrape_wp_json_api(base_url, label, max_items, normalize_url_fn=_normalize_
         return []
 
 
+def _xml_local_name(tag):
+    if not isinstance(tag, str):
+        return ""
+    return tag.rsplit("}", 1)[-1].lower()
+
+
+def _sitemap_url_numbers(url):
+    path = urlsplit(str(url or "")).path
+    return tuple(int(n) for n in re.findall(r"\d+", path))
+
+
+def _parse_sitemap_document(xml_text):
+    child_sitemaps = []
+    url_entries = []
+    cleaned = (xml_text or "").lstrip("\ufeff").strip()
+    if not cleaned:
+        return child_sitemaps, url_entries
+
+    try:
+        root = ET.fromstring(cleaned.encode("utf-8"))
+        for elem in root.iter():
+            local = _xml_local_name(elem.tag)
+            if local == "sitemap":
+                loc = ""
+                lastmod = ""
+                for child in elem:
+                    cname = _xml_local_name(child.tag)
+                    if cname == "loc" and child.text:
+                        loc = child.text.strip()
+                    elif cname == "lastmod" and child.text:
+                        lastmod = _clean_text(child.text)
+                if loc:
+                    child_sitemaps.append((loc, lastmod))
+            elif local == "url":
+                loc = ""
+                lastmod = ""
+                news_title = ""
+                news_pub_date = ""
+                for child in elem:
+                    cname = _xml_local_name(child.tag)
+                    if cname == "loc" and child.text and not loc:
+                        loc = child.text.strip()
+                    elif cname == "lastmod" and child.text and not lastmod:
+                        lastmod = _clean_text(child.text)
+                    elif cname == "news":
+                        for news_child in child.iter():
+                            nname = _xml_local_name(news_child.tag)
+                            ntext = (news_child.text or "").strip()
+                            if not ntext:
+                                continue
+                            if nname == "title" and not news_title:
+                                news_title = clean_scraped_title(ntext)
+                            elif nname == "publication_date" and not news_pub_date:
+                                news_pub_date = _clean_text(ntext)
+                if loc:
+                    url_entries.append((loc, news_title, news_pub_date or lastmod))
+        return child_sitemaps, url_entries
+    except ET.ParseError:
+        pass
+
+    with warnings.catch_warnings():
+        if XMLParsedAsHTMLWarning is not None:
+            warnings.simplefilter("ignore", XMLParsedAsHTMLWarning)
+        soup = BeautifulSoup(cleaned, "html.parser")
+
+    for sm_tag in soup.find_all("sitemap"):
+        loc_tag = sm_tag.find("loc", recursive=False)
+        if loc_tag and loc_tag.get_text().strip():
+            lastmod_tag = sm_tag.find("lastmod", recursive=False)
+            lastmod = _clean_text(lastmod_tag.get_text()) if lastmod_tag else ""
+            child_sitemaps.append((loc_tag.get_text().strip(), lastmod))
+
+    for url_tag in soup.find_all("url"):
+        loc_tag = url_tag.find("loc", recursive=False)
+        if not loc_tag or not loc_tag.get_text().strip():
+            continue
+        loc = loc_tag.get_text().strip()
+        news_tag = url_tag.find("news:news", recursive=False) or url_tag.find("news", recursive=False)
+        title = ""
+        news_pub = ""
+        if news_tag:
+            title_tag = news_tag.find("news:title") or news_tag.find("title")
+            if title_tag and title_tag.get_text().strip():
+                title = clean_scraped_title(title_tag.get_text())
+            pub_tag = news_tag.find("news:publication_date") or news_tag.find("publication_date")
+            if pub_tag and pub_tag.get_text().strip():
+                news_pub = _clean_text(pub_tag.get_text())
+        lastmod_tag = url_tag.find("lastmod", recursive=False)
+        lastmod = _clean_text(lastmod_tag.get_text()) if lastmod_tag else ""
+        url_entries.append((loc, title, news_pub or lastmod))
+
+    return child_sitemaps, url_entries
+
+
 def _scrape_xml_sitemap(sitemap_urls, label, url_pattern, max_items, normalize_url_fn=_normalize_url):
-    for sm_url in sitemap_urls:
+    pending = list(sitemap_urls)
+    visited = set()
+    items = []
+    seen = set()
+    fetches = 0
+    max_fetches = 6
+
+    while pending and fetches < max_fetches:
+        sm_url = pending.pop(0)
+        if not sm_url or sm_url in visited:
+            continue
+        visited.add(sm_url)
+        fetches += 1
         try:
             resp = browser_get(sm_url, timeout=20)
             if resp.status_code != 200:
                 continue
             xml_text = decode_response_text(resp)
-            soup = BeautifulSoup(xml_text, "html.parser")
-            items = []
-            seen = set()
-            for url_tag in soup.find_all("url"):
-                loc_tag = url_tag.find("loc")
-                if not loc_tag:
-                    continue
-                loc = normalize_url_fn(loc_tag.get_text().strip())
+            child_sitemaps, url_entries = _parse_sitemap_document(xml_text)
+
+            if child_sitemaps:
+                child_sitemaps.sort(
+                    key=lambda entry: (
+                        1 if re.search(r"(?:news|blog|post|article)", entry[0], re.IGNORECASE) else 0,
+                        entry[1] or "",
+                        _sitemap_url_numbers(entry[0]),
+                    ),
+                    reverse=True,
+                )
+                prioritized_children = [
+                    child_loc
+                    for child_loc, _ in child_sitemaps[:max_fetches]
+                    if child_loc not in visited
+                ]
+                if prioritized_children:
+                    prioritized_set = set(prioritized_children)
+                    pending = prioritized_children + [u for u in pending if u not in prioritized_set]
+
+            for raw_loc, raw_title, raw_pub in url_entries:
+                loc = normalize_url_fn(raw_loc)
                 if not loc or loc in seen:
                     continue
-                if url_pattern and not re.search(url_pattern, loc):
+                if url_pattern and not re.search(url_pattern, loc, re.IGNORECASE):
                     continue
                 seen.add(loc)
-                title_tag = url_tag.find("news:title") or url_tag.find("title")
-                if title_tag and title_tag.get_text().strip():
-                    title = clean_scraped_title(title_tag.get_text())
+                if raw_title:
+                    title = raw_title
                 else:
                     slug = urlsplit(loc).path.rstrip("/").rsplit("/", 1)[-1]
                     title = _clean_text(slug.replace("-", " ").replace("_", " ")).capitalize()
                 if is_garbage_title(title):
                     continue
-                pub_tag = url_tag.find("news:publication_date") or url_tag.find("lastmod")
-                pub_date = _clean_text(pub_tag.get_text()) if pub_tag else _utc_now().isoformat()
+                pub_date = raw_pub or _utc_now().isoformat()
                 items.append({
                     "title": title,
                     "url": loc,
                     "source": f"Web / {label}",
                     "source_type": "scraped_web",
-                    "published_at": pub_date or _utc_now().isoformat(),
+                    "published_at": pub_date,
                     "category": "AI Stack",
                     "raw_summary": title,
                 })
-                if len(items) >= max_items:
-                    return items
-            if items:
-                return items
+            if len(items) >= max_items:
+                break
         except Exception:
             continue
+
+    if items:
+        items.sort(key=lambda x: x["published_at"], reverse=True)
+        return items[:max_items]
     return []
 
 
 def _scrape_wayback_html_fallback(base_url, label, url_pattern, ignore_patterns, max_items, normalize_url_fn=_normalize_url):
-    """Fetch the most recent HTTP 200 Wayback Machine snapshot within 7 days via CDX API."""
     try:
         from_date = (_utc_now() - dt.timedelta(days=7)).strftime("%Y%m%d")
         cdx_url = (
             f"https://web.archive.org/cdx/search/cdx?url={base_url}"
             f"&output=json&limit=-1&filter=statuscode:200&from={from_date}&fl=timestamp,original"
         )
-        cdx_resp = requests.get(cdx_url, timeout=15)
+        cdx_resp = safe_http_get(cdx_url, timeout=(8, 12), max_bytes=512 * 1024)
         if cdx_resp.status_code != 200:
             return []
         rows = cdx_resp.json() or []
@@ -584,7 +815,7 @@ def _scrape_wayback_html_fallback(base_url, label, url_pattern, ignore_patterns,
             return []
         timestamp, original = rows[-1][0], rows[-1][1]
         snapshot_url = f"https://web.archive.org/web/{timestamp}id_/{original}"
-        snap_resp = requests.get(snapshot_url, headers=HTML_BROWSER_HEADERS, timeout=25)
+        snap_resp = safe_http_get(snapshot_url, headers=HTML_BROWSER_HEADERS, timeout=(10, 20), max_bytes=MAX_HTTP_RESPONSE_BYTES)
         if snap_resp.status_code != 200:
             return []
         return _parse_html_articles(
@@ -595,7 +826,6 @@ def _scrape_wayback_html_fallback(base_url, label, url_pattern, ignore_patterns,
 
 
 def scrape_vllm_blog(base_url, label, max_items, normalize_url_fn=_normalize_url):
-    """Dedicated scraper for vllm.ai/blog (RSS -> clean HTML -> Jina Reader -> Wayback)."""
     blog_url = base_url or "https://vllm.ai/blog"
     pattern = r"/blog/20\d{2}-\d{2}-\d{2}-[a-z0-9-]+"
     ignore_patterns = re.compile(r"/(about|contact|privacy|terms|docs|events)/?", re.IGNORECASE)
@@ -632,7 +862,6 @@ def scrape_vllm_blog(base_url, label, max_items, normalize_url_fn=_normalize_url
 
 
 def scrape_unsloth_blog(base_url, label, max_items, normalize_url_fn=_normalize_url):
-    """Dedicated scraper for unsloth.ai/blog (RSS -> HTML -> Jina Reader -> Wayback)."""
     blog_url = base_url or "https://unsloth.ai/blog"
     pattern = r"/blog/[a-z0-9-]{4,}"
     ignore_patterns = re.compile(r"/(about|contact|privacy|terms|pricing|docs)/?", re.IGNORECASE)
@@ -669,7 +898,6 @@ def scrape_unsloth_blog(base_url, label, max_items, normalize_url_fn=_normalize_
 
 
 def scrape_ollama_blog(base_url, label, max_items, normalize_url_fn=_normalize_url):
-    """Dedicated scraper for ollama.com/blog (HTML -> Jina Reader -> Wayback)."""
     blog_url = base_url or "https://ollama.com/blog"
     pattern = r"/blog/[a-z0-9-]{4,}"
     ignore_patterns = re.compile(r"/(library|download|models|search|signin)/?", re.IGNORECASE)
@@ -695,7 +923,6 @@ def scrape_ollama_blog(base_url, label, max_items, normalize_url_fn=_normalize_u
 
 
 def scrape_polars_blog(base_url, label, max_items, normalize_url_fn=_normalize_url):
-    """Dedicated scraper for pola.rs/posts/ (RSS -> HTML -> Jina Reader -> Wayback)."""
     blog_url = base_url or "https://pola.rs/posts/"
     pattern = r"/posts/[a-z0-9-]{4,}"
     ignore_patterns = re.compile(r"/(about|contact|privacy|terms|docs|cloud)/?", re.IGNORECASE)
@@ -732,7 +959,6 @@ def scrape_polars_blog(base_url, label, max_items, normalize_url_fn=_normalize_u
 
 
 def scrape_rocm_blogs(base_url, label, max_items, normalize_url_fn=_normalize_url):
-    """Dedicated scraper for AMD ROCm Blogs (RSS/Atom -> HTML -> Jina Reader -> Wayback)."""
     blog_url = base_url or "https://rocm.blogs.amd.com/"
     pattern = r"/blogs/(?:artificial-intelligence|software-tools-optimization|high-performance-computing)/[a-z0-9_-]+"
     ignore_patterns = re.compile(r"/(about|contact|privacy|terms|search|tags|authors)/?", re.IGNORECASE)
@@ -769,7 +995,6 @@ def scrape_rocm_blogs(base_url, label, max_items, normalize_url_fn=_normalize_ur
 
 
 def scrape_anthropic_pages(base_url, label, max_items, normalize_url_fn=_normalize_url):
-    """Dedicated scraper for Anthropic News & Research (no official RSS feed; HTML -> Jina Reader -> Sitemap -> Wayback)."""
     page_url = base_url or "https://www.anthropic.com/news"
     if "/research" in page_url.lower():
         pattern = r"/research/[a-z0-9-]{4,}"
@@ -808,7 +1033,6 @@ def scrape_anthropic_pages(base_url, label, max_items, normalize_url_fn=_normali
 
 
 def scrape_meta_ai_blog(base_url, label, max_items, normalize_url_fn=_normalize_url):
-    """Dedicated scraper for Meta AI Blog (no official RSS feed; HTML -> Jina Reader -> Wayback)."""
     blog_url = base_url or "https://ai.meta.com/blog/"
     pattern = r"/blog/[a-z0-9-]{4,}/?"
     ignore_patterns = re.compile(
@@ -848,8 +1072,6 @@ DEDICATED_SCRAPERS = {
 
 
 def scrape_single_html_target(label, target, max_items=12, normalize_url_fn=_normalize_url):
-    """Dispatch to a dedicated per-source scraper when available, or fall back to
-    the universal browser-impersonated HTML scraper (zero Google News fallback)."""
     ignore_patterns = re.compile(
         r"/(about|contact|privacy|terms|login|signup|register|tag|category|author|cart|search|feed)/?",
         re.IGNORECASE,

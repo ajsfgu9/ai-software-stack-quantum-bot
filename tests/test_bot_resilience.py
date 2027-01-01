@@ -1,0 +1,179 @@
+import datetime as dt
+import os
+import tempfile
+import unittest
+from unittest.mock import MagicMock, patch
+
+import app
+
+
+class TestSoftwareStackBotResilience(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmpdir.name, "test.db")
+        app.DB_PATH = self.db_path
+        if hasattr(app._thread_local, "conn"):
+            try:
+                app._thread_local.conn.close()
+            except Exception:
+                pass
+            app._thread_local.conn = None
+        app.CANDIDATE_QUEUE.clear()
+        app.SEEN_URLS_CACHE.clear()
+        app.SEEN_FINGERPRINTS_CACHE.clear()
+        app.HN_QUALIFIED_IDS_CACHE.clear()
+        app.FEED_FAILURE_STATE.clear()
+        app._llm_backoff_until = None
+        app._llm_consecutive_outages = 0
+        app._last_llm_outage_alert_at = None
+        app._last_arxiv_fetch_at = None
+        app.init_db()
+
+    def tearDown(self):
+        if hasattr(app._thread_local, "conn") and app._thread_local.conn is not None:
+            app._thread_local.conn.close()
+            app._thread_local.conn = None
+        self.tmpdir.cleanup()
+
+    def test_redact_secrets_strips_telegram_token_url(self):
+        msg = "ConnectionError: Max retries exceeded with url: /bot987654:XYZ_SECRET/sendMessage"
+        scrubbed = app.redact_secrets(msg)
+        self.assertNotIn("987654:XYZ_SECRET", scrubbed)
+        self.assertIn("/bot<REDACTED>/sendMessage", scrubbed)
+
+    def test_escape_html_attr_preserves_query_entities_and_quotes(self):
+        raw_url = 'https://example.com/blog?a=1&region=eu&section=ai&copy=1&q="vllm"'
+        escaped = app.escape_html_attr(raw_url)
+        self.assertIn("&amp;region=eu", escaped)
+        self.assertIn("&amp;section=ai", escaped)
+        self.assertIn("&amp;copy=1", escaped)
+        self.assertIn("&quot;vllm&quot;", escaped)
+        self.assertNotIn("®", escaped)
+        self.assertNotIn("§", escaped)
+        self.assertNotIn("©", escaped)
+
+    def test_hn_interleaves_topstories_and_beststories(self):
+        top_ids = list(range(1, 81))
+        best_ids = list(range(1001, 1081))
+
+        def fake_get(url, **kwargs):
+            resp = MagicMock()
+            resp.status_code = 200
+            if "topstories" in url:
+                resp.json.return_value = top_ids
+            else:
+                resp.json.return_value = best_ids
+            return resp
+
+        fetched_sids = []
+
+        def fake_fetch_item(session, sid):
+            fetched_sids.append(sid)
+            return None
+
+        with patch.object(app.requests, "get", side_effect=fake_get), patch.object(
+            app, "_fetch_hn_item", side_effect=fake_fetch_item
+        ):
+            app.fetch_hackernews()
+
+        self.assertTrue(any(sid >= 1001 for sid in fetched_sids), "beststories must be included")
+        self.assertTrue(any(sid <= 80 for sid in fetched_sids), "topstories must be included")
+
+    def test_llm_outage_preserves_queue_and_persists_to_sqlite(self):
+        items = [
+            {
+                "title": f"Kernel Release {i}",
+                "url": f"https://example.com/k-{i}",
+                "source": "Test",
+                "source_type": "rss",
+                "raw_summary": "Detailed kernel benchmarks " * 10,
+                "_enqueued_at": app.utc_now().isoformat(),
+            }
+            for i in range(4)
+        ]
+        app.CANDIDATE_QUEUE.extend(items)
+        app.db_enqueue_pending(items)
+
+        with patch.object(app, "classify_batch", return_value=None), patch.object(
+            app, "send_telegram", return_value=True
+        ) as mock_tg:
+            app.drain_queue()
+
+        self.assertEqual(len(app.CANDIDATE_QUEUE), 4)
+        self.assertTrue(all(it.get("_retry_count", 0) == 0 for it in app.CANDIDATE_QUEUE))
+        mock_tg.assert_called_once()
+
+        app.CANDIDATE_QUEUE.clear()
+        app.SEEN_URLS_CACHE.clear()
+        app.SEEN_FINGERPRINTS_CACHE.clear()
+        self.assertEqual(app.load_pending_queue(), 4)
+
+    def test_alert_overflow_stays_pending_and_never_demotes_to_digest(self):
+        orig_max = app.MAX_ALERTS_PER_FLUSH
+        app.MAX_ALERTS_PER_FLUSH = 2
+        try:
+            for idx in range(3):
+                app.insert_item(
+                    {
+                        "title": f"High Signal {idx}",
+                        "url": f"https://example.com/a-{idx}",
+                        "source": "Test",
+                        "source_type": "rss",
+                        "category": "Serving",
+                        "stack_layer": "5. Serving",
+                        "bottleneck_addressed": "KV-cache",
+                        "specific_tech": "vLLM",
+                        "relevance_score": 8.5,
+                        "why_it_matters": "Detail",
+                        "ai_stack_thesis": "Thesis",
+                        "telegram_summary": "Summary",
+                        "raw_summary": "Raw",
+                        "raw_llm_json": "{}",
+                    }
+                )
+            with patch.object(app, "send_telegram", return_value=(True, False)):
+                sent = app.flush_pending_alerts()
+            self.assertEqual(sent, 2)
+            # Digest must not steal the 3rd alert-tier item
+            with patch.object(app, "send_telegram", return_value=(True, False)):
+                digest_sent = app.send_digest()
+            self.assertEqual(digest_sent, 0)
+            # Next alert flush delivers the remaining 3rd item
+            with patch.object(app, "send_telegram", return_value=(True, False)):
+                sent2 = app.flush_pending_alerts()
+            self.assertEqual(sent2, 1)
+        finally:
+            app.MAX_ALERTS_PER_FLUSH = orig_max
+
+    def test_no_github_homepage_fallback_and_score_bounds(self):
+        self.assertFalse(app._should_allow_homepage_fallback("https://github.com/vllm-project/vllm/releases.atom"))
+        self.assertEqual(app.parse_valid_score(9.0), 9.0)
+        self.assertIsNone(app.parse_valid_score(85))
+        self.assertIsNone(app.parse_valid_score(-2))
+
+    def test_fingerprint_ttl_and_stub_upgrade(self):
+        stub = {
+            "title": "Weekly AI Stack Roundup",
+            "url": "https://example.com/roundup-1",
+            "source": "HN",
+            "source_type": "community",
+            "raw_summary": "Trending Hacker News story. Points: 20. Comments: 3. Text: ",
+        }
+        app.mark_url_processed(stub, "rejected_stub")
+        fp = app.item_fingerprint(stub)
+        rich = dict(stub, raw_summary="Full engineering benchmark report covering FP8 GEMM kernels " * 5)
+        self.assertFalse(app.processed_url_exists(rich["url"], item=rich))
+        self.assertFalse(app.processed_fingerprint_exists(fp, item=rich))
+
+        old_ts = (app.utc_now() - dt.timedelta(days=app.FINGERPRINT_TTL_DAYS + 2)).isoformat()
+        conn = app.connect_db()
+        conn.execute(
+            "UPDATE processed_fingerprints SET status = 'rejected', last_seen_at = ? WHERE content_fingerprint = ?",
+            (old_ts, fp),
+        )
+        conn.commit()
+        self.assertFalse(app.processed_fingerprint_exists(fp, item=stub))
+
+
+if __name__ == "__main__":
+    unittest.main()
