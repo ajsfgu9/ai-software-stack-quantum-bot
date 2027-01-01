@@ -21,8 +21,10 @@ from dotenv import load_dotenv
 from apscheduler.schedulers.background import BackgroundScheduler
 
 from scrapers import (
+    _clean_text as clean_text,
     DEDICATED_SCRAPERS,
     split_pipe_specs,
+    storable_text,
     fetch_rss_with_tls_fallback,
     is_block_page,
     read_capped,
@@ -357,19 +359,10 @@ def utc_now():
 
 _last_flush_time = utc_now()
 
-_HTML_TAG_RE = re.compile(r"</?[a-zA-Z][^>]*>")
 _HN_BOILERPLATE_RE = re.compile(
     r"^(?:Newest|Trending)\s+Hacker\s+News\s+story\.\s*Points:\s*\d+\.\s*Comments:\s*\d+\.\s*Text:\s*",
     re.IGNORECASE,
 )
-
-
-def clean_text(value):
-    if not value:
-        return ""
-    text = html.unescape(str(value))
-    text = _HTML_TAG_RE.sub(" ", text)
-    return " ".join(text.replace("\n", " ").replace("\t", " ").split())
 
 
 def safe_float(value, default=0.0):

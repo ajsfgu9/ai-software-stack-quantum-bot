@@ -53,6 +53,13 @@ class TestSoftwareStackBotResilience(unittest.TestCase):
         self.assertNotIn("§", escaped)
         self.assertNotIn("©", escaped)
 
+    def test_clean_text_removes_only_real_tags(self):
+        for text in ("for n<N the link runs at >1 TB/s", "std::vector<int> beats List<String>", "a <b and c> d"):
+            self.assertEqual(app.clean_text(text), text)
+        markup = '<p class="lead">A &lt;b&gt;bold&lt;/b&gt; claim<br/> with a <a href="https://example.com/?a=1">link</a></p>'
+        self.assertEqual(app.clean_text(markup), "A bold claim with a link")
+        self.assertEqual(app.clean_text("half an emoji \ud83d here"), "half an emoji here")
+
     def test_hn_interleaves_topstories_and_beststories(self):
         top_ids = list(range(1, 81))
         best_ids = list(range(1001, 1081))
